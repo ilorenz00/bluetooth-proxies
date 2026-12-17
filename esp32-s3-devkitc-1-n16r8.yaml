@@ -1,0 +1,66 @@
+# Bluetooth proxy for the diymore ESP32-S3 DevKitC-1 N16R8
+# (16 MB flash, external antenna)
+#
+# Additional gateways: override the substitutions on the command line, e.g.
+#   esphome -s name ble-gateway-2 -s friendly_name "BLE Gateway 2" run esp32-s3-devkitc-1-n16r8.yaml
+substitutions:
+  name: ble-gateway
+  friendly_name: BLE Gateway
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.12.0
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  # Log to the USB-C port behind the CH343 serial converter. For the
+  # native USB port of the ESP32-S3 use USB_SERIAL_JTAG instead.
+  hardware_uart: UART0
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: ${friendly_name} Fallback
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+esp32_ble_tracker:
+  scan_parameters:
+    # The window is left unset on purpose: ESPHome then picks a value that
+    # coexists with WiFi and shrinks it while connections are active.
+    interval: 320ms
+    active: true
+    continuous: true
+
+bluetooth_proxy:
+  active: true
+  connection_slots: 3
+
+sensor:
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+
+  - platform: uptime
+    name: Uptime
+
+button:
+  - platform: restart
+    name: Restart

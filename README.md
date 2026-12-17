@@ -15,3 +15,18 @@ Flash the firmware directly from your browser via USB using the web installer on
 Installed devices receive over-the-air updates through their firmware `update` entity, which checks the production channel manifest at `https://firmware.esphome.io/bluetooth-proxy/<device>/manifest.json`.
 
 Releases are versioned using CalVer (`YY.M.N`) and published from this repository. Every published release is promoted to the beta channel first; releases that are not marked as a prerelease are also promoted to the production channel. To follow the beta channel, point the `update` component's `source` at `manifest-beta.json` instead of `manifest.json` in your device configuration.
+
+## Custom: ESP32-S3 DevKitC-1 N16R8
+
+`esp32-s3-devkitc-1-n16r8.yaml` is a configuration of this fork for the diymore ESP32-S3 DevKitC-1 N16R8 (16 MB flash). It acts as a Bluetooth proxy with active connections.
+
+1. Copy `secrets.yaml.example` to `secrets.yaml` and fill in your values. `secrets.yaml` is ignored by git.
+2. Flash via USB: `esphome run esp32-s3-devkitc-1-n16r8.yaml`
+
+For additional gateways, override the substitutions:
+
+```sh
+esphome -s name ble-gateway-2 -s friendly_name "BLE Gateway 2" run esp32-s3-devkitc-1-n16r8.yaml
+```
+
+On Windows, run ESPHome from PowerShell, because ESP-IDF does not support Git Bash.
