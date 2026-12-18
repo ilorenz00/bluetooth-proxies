@@ -1,0 +1,30 @@
+# Xiaomi Body Composition Scale S400 (MJTZC01YM / MJTZC03YM).
+# Passive: the scale broadcasts encrypted MiBeacon advertisements, no
+# connection or pairing and no connection slot is used.
+#
+# Include it from a gateway config:
+#   packages:
+#     xiaomi_s400: !include devices/xiaomi-s400.yaml
+# and add `s400_mac` and `s400_bindkey` (32 hex characters, "BLE KEY" from
+# Xiaomi-cloud-tokens-extractor) to secrets.yaml. Re-pairing or resetting the
+# scale in the Xiaomi app changes the bindkey.
+#
+# The scale reports raw values only. Body composition (fat, muscle, ...) can be
+# calculated in Home Assistant, e.g. with the bodymiscale integration.
+
+sensor:
+  - platform: xiaomi_body_scale
+    mac_address: !secret s400_mac
+    bindkey: !secret s400_bindkey
+    weight:
+      name: "Gewicht"
+    impedance_low:
+      name: "Impedanz 50 kHz"
+    impedance_high:
+      name: "Impedanz 250 kHz"
+    heart_rate:
+      name: "Waage Puls"
+    profile_id:
+      name: "Waage Profil"
+    stabilized:
+      name: "Waage Messung abgeschlossen"

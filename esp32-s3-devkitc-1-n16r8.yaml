@@ -10,6 +10,7 @@ substitutions:
 packages:
   # Optional devices read directly by this gateway
   beurer_bm54: !include devices/beurer-bm54.yaml
+  xiaomi_s400: !include devices/xiaomi-s400.yaml
   # Listed last: its esp32_ble settings (5 connections) take precedence
   contour_next_one: !include devices/contour-next-one.yaml
 
@@ -17,6 +18,9 @@ esphome:
   name: ${name}
   friendly_name: ${friendly_name}
   min_version: 2026.12.0
+  # Used by devices/*: accept BLE data only over MITM-authenticated links
+  includes:
+    - devices/ble_auth_guard.h
 
 esp32:
   board: esp32-s3-devkitc-1

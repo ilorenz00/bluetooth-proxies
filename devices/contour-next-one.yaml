@@ -12,6 +12,11 @@
 # Afterwards the ESP32 connects whenever the meter advertises (Bluetooth on)
 # and fetches all records newer than the last one it has seen.
 
+esphome:
+  on_boot:
+    # Track MITM authentication for this client (devices/ble_auth_guard.h)
+    - lambda: 'ble_auth_guard::guard_for(id(contour));'
+
 esp32_ble:
   # 3 proxy slots + blood pressure monitor + glucose meter
   max_connections: 5
@@ -23,6 +28,12 @@ time:
     id: contour_clock
 
 globals:
+  # Sequence number of the last published measurement; a context record
+  # (meal marker) is only applied to that one.
+  - id: contour_pub_seq
+    type: int
+    restore_value: false
+    initial_value: "-1"
   # Time (seconds since 2000, meter clock) of the last record passed on.
   # The meter sends sequence number 0 for every record, so it is no use.
   - id: contour_last_stamp
@@ -41,19 +52,19 @@ ble_client:
           if (err != ESP_OK) ESP_LOGW("contour", "pair() failed: %d", err);
       - wait_until:
           condition:
-            lambda: 'return id(contour)->is_paired();'
+            lambda: 'return ble_auth_guard::secure(id(contour));'
           timeout: 40s
       # Only accept data over a bonded, encrypted link
       - if:
           condition:
-            lambda: 'return !id(contour)->is_paired();'
+            lambda: 'return !ble_auth_guard::secure(id(contour));'
           then:
             - logger.log:
                 level: WARN
                 format: "Contour not paired, disconnecting"
             - ble_client.disconnect: contour
       - lambda: |-
-          if (!id(contour)->is_paired()) return;
+          if (!ble_auth_guard::secure(id(contour))) return;
           // Enable notifications (measurement, context) and indications (RACP)
           // again now that the link is encrypted. The CCCD handle is looked up
           // in the ESP-IDF GATT cache.
@@ -82,7 +93,7 @@ ble_client:
       # Ask for all records newer than the last known sequence number
       - if:
           condition:
-            lambda: 'return id(contour)->is_paired();'
+            lambda: 'return ble_auth_guard::secure(id(contour));'
           then:
             - ble_client.ble_write:
                 id: contour
@@ -164,7 +175,7 @@ sensor:
     characteristic_uuid: "2a18"
     notify: true
     lambda: |-
-      if (!id(contour)->is_paired()) {
+      if (!ble_auth_guard::secure(id(contour))) {
         ESP_LOGW("contour", "Ignoring measurement over an unpaired link");
         return NAN;
       }
@@ -258,6 +269,9 @@ sensor:
       ESP_LOGI("contour", "Glucose #%u: %.0f mg/dL, %s (offset %d min), status 0x%04X", seq, mgdl, ts, offset_min, status);
       id(contour_time).publish_state(ts);
       id(contour_glucose).publish_state(mgdl);
+      id(contour_pub_seq) = seq;
+      // Flag 0x10: a context record (meal marker) follows; otherwise there is none
+      if (!(flags & 0x10)) id(contour_meal).publish_state("Kein Marker");
       return NAN;
 
   # Record Access Control Point 0x2A52 (indicate): reports the end of a transfer
@@ -291,7 +305,31 @@ sensor:
     characteristic_uuid: "2a34"
     notify: true
     lambda: |-
-      ESP_LOGD("contour", "Context record (%u bytes)", (unsigned) x.size());
+      // Glucose Measurement Context: flags, sequence number, optional fields
+      if (!ble_auth_guard::secure(id(contour))) {
+        ESP_LOGW("contour", "Ignoring context over an unauthenticated link");
+        return NAN;
+      }
+      if (x.size() < 3) return NAN;
+      const uint8_t flags = x[0];
+      const uint16_t seq = x[1] | (x[2] << 8);
+      size_t i = 3;
+      if (flags & 0x80) i += 1;  // extended flags
+      if (flags & 0x01) i += 3;  // carbohydrate id + SFLOAT
+      if (!(flags & 0x02) || x.size() < i + 1) {
+        ESP_LOGD("contour", "Context #%u without meal marker", seq);
+        return NAN;
+      }
+      const uint8_t meal = x[i];
+      static const char *const MEALS[] = {"Kein Marker", "Vor dem Essen", "Nach dem Essen",
+                                          "Nuechtern", "Snack", "Schlafenszeit"};
+      const char *text = meal < 6 ? MEALS[meal] : "Unbekannt";
+      ESP_LOGI("contour", "Context #%u: meal %u (%s)", seq, meal, text);
+      if ((int) seq != id(contour_pub_seq)) {
+        ESP_LOGD("contour", "Context #%u does not belong to the last published record", seq);
+        return NAN;
+      }
+      id(contour_meal).publish_state(text);
       return NAN;
 
   - platform: template
@@ -304,6 +342,10 @@ sensor:
     state_class: measurement
 
 text_sensor:
+  - platform: template
+    id: contour_meal
+    name: Blutzucker Mahlzeit
+    icon: mdi:food-apple-outline
   - platform: template
     id: contour_time
     name: Blutzucker Messzeit

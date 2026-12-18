@@ -6,3 +6,4 @@ secrets.yaml
 !/.gitignore
 venv/
 .claude/
+tools/xiaomi-token-extractor/tokens.json

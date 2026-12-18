@@ -9,6 +9,11 @@
 # The ESP32 connects automatically when the monitor advertises, i.e. after a
 # measurement once Bluetooth transfer is enabled on the monitor.
 
+esphome:
+  on_boot:
+    # Track MITM authentication for this client (devices/ble_auth_guard.h)
+    - lambda: 'ble_auth_guard::guard_for(id(bm54));'
+
 esp32_ble:
   # 3 proxy slots + 1 for the monitor
   max_connections: 4
@@ -27,7 +32,7 @@ ble_client:
           if (err != ESP_OK) ESP_LOGW("bm54", "pair() failed: %d", err);
       - wait_until:
           condition:
-            lambda: 'return id(bm54)->is_paired();'
+            lambda: 'return ble_auth_guard::secure(id(bm54));'
           timeout: 40s
       # Enable indications again now that the link is encrypted. The CCCD
       # normally directly follows the characteristic value handle.
@@ -35,14 +40,14 @@ ble_client:
       # e.g. a device spoofing the monitor's address.
       - if:
           condition:
-            lambda: 'return !id(bm54)->is_paired();'
+            lambda: 'return !ble_auth_guard::secure(id(bm54));'
           then:
             - logger.log:
                 level: WARN
                 format: "BM54 not paired, disconnecting"
             - ble_client.disconnect: bm54
       - lambda: |-
-          if (!id(bm54)->is_paired()) return;
+          if (!ble_auth_guard::secure(id(bm54))) return;
           uint16_t h = id(bm54_raw)->handle;
           if (h == 0) {
             ESP_LOGW("bm54", "Measurement characteristic not found");
@@ -53,7 +58,7 @@ ble_client:
               id(bm54)->get_gattc_if(), id(bm54)->get_conn_id(), h + 1,
               sizeof(indicate), indicate, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
           ESP_LOGI("bm54", "Indications re-enabled at handle 0x%04X (err %d, paired %d)",
-                   h + 1, err, id(bm54)->is_paired());
+                   h + 1, err, ble_auth_guard::secure(id(bm54)));
     on_disconnect:
       - logger.log: "BM54 disconnected"
     on_passkey_request:
@@ -151,7 +156,7 @@ sensor:
         if (exponent >= 8) exponent -= 16;
         return mantissa * powf(10.0f, exponent);
       };
-      if (!id(bm54)->is_paired()) {
+      if (!ble_auth_guard::secure(id(bm54))) {
         ESP_LOGW("bm54", "Ignoring measurement over an unpaired link");
         return NAN;
       }

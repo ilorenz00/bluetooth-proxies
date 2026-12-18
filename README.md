@@ -47,3 +47,16 @@ On Windows, run ESPHome from PowerShell, because ESP-IDF does not support Git Ba
 - Add `contour_mac` to `secrets.yaml` and keep the `packages:` entry (listed last, so its `max_connections: 5` wins).
 - First pairing: put the meter in pairing mode and enter its PIN in the `Contour PIN` entity within about 30 seconds.
 - The meter sends a new measurement when Bluetooth is on after measuring. `Contour Messungen abrufen` asks for stored records. Records are deduplicated by their timestamp, and `Contour alle Messungen erneut senden` resets this.
+- The meal marker chosen on the meter (Glucose Measurement Context) is published as `Blutzucker Mahlzeit` for the latest record.
+
+### Xiaomi Body Composition Scale S400
+
+`devices/xiaomi-s400.yaml` decrypts the scale's MiBeacon broadcasts (weight, impedance at 50 and 250 kHz, heart rate, profile). It only listens and uses no connection slot.
+
+- Add `s400_mac` and `s400_bindkey` to `secrets.yaml`. `tools/xiaomi-token-extractor/run.ps1` fetches the bindkey from the Xiaomi cloud and writes it there.
+- The scale only broadcasts measurements after it was set up in Xiaomi Home and a first weigh-in was done through the app. While the app is connected during a weigh-in, nothing is broadcast.
+- Body composition (fat, muscle, ...) can be calculated in Home Assistant, e.g. with the bodymiscale integration.
+
+### MITM check for paired devices
+
+`devices/ble_auth_guard.h` is included by the gateway config. BM 54 and Contour data are accepted only over a link that was authenticated with a passkey (MITM protection); a "Just Works" link from a device spoofing the MAC is disconnected.
