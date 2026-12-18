@@ -28,13 +28,21 @@ ble_client:
       - wait_until:
           condition:
             lambda: 'return id(bm54)->is_paired();'
-          timeout: 25s
+          timeout: 40s
       # Enable indications again now that the link is encrypted. The CCCD
       # normally directly follows the characteristic value handle.
+      # Only accept data over a bonded, encrypted link: drop anything else,
+      # e.g. a device spoofing the monitor's address.
+      - if:
+          condition:
+            lambda: 'return !id(bm54)->is_paired();'
+          then:
+            - logger.log:
+                level: WARN
+                format: "BM54 not paired, disconnecting"
+            - ble_client.disconnect: bm54
       - lambda: |-
-          if (!id(bm54)->is_paired()) {
-            ESP_LOGW("bm54", "Not paired, measurements may not be sent");
-          }
+          if (!id(bm54)->is_paired()) return;
           uint16_t h = id(bm54_raw)->handle;
           if (h == 0) {
             ESP_LOGW("bm54", "Measurement characteristic not found");
@@ -71,6 +79,10 @@ ble_client:
           level: WARN
           format: "BM54 pairing PIN: %06u"
           args: [passkey]
+
+time:
+  - platform: homeassistant
+    id: bm54_clock
 
 globals:
   # Timestamp of the last record passed on, per user ID sent by the monitor
@@ -139,6 +151,10 @@ sensor:
         if (exponent >= 8) exponent -= 16;
         return mantissa * powf(10.0f, exponent);
       };
+      if (!id(bm54)->is_paired()) {
+        ESP_LOGW("bm54", "Ignoring measurement over an unpaired link");
+        return NAN;
+      }
       if (x.size() < 7) {
         ESP_LOGW("bm54", "Measurement too short (%u bytes)", (unsigned) x.size());
         return NAN;
@@ -153,7 +169,7 @@ sensor:
       if ((flags & 0x02) && x.size() >= i + 7) {
         const uint16_t year = x[i] | (x[i + 1] << 8);
         const uint8_t mon = x[i + 2], day = x[i + 3], hour = x[i + 4], min = x[i + 5], sec = x[i + 6];
-        time_ok = mon >= 1 && mon <= 12 && day >= 1 && day <= 31 && hour < 24 && min < 60 && sec < 60;
+        time_ok = year >= 2020 && year <= 2099 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31 && hour < 24 && min < 60 && sec < 60;
         snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u", year, mon, day, hour, min, sec);
         i += 7;
       }
@@ -181,6 +197,18 @@ sensor:
       if (ts[0]) {
         const uint32_t stamp = ((((((uint32_t) (x[7] | (x[8] << 8)) - 2000) * 12 + x[9]) * 31 + x[10]) * 24 + x[11]) * 60 + x[12]) * 60 + x[13];
         uint32_t &last = (user <= 0) ? id(bm54_last_user0) : (user == 1) ? id(bm54_last_user1) : id(bm54_last_user2);
+        // Reject records more than a day in the future: they would block all
+        // later records. Needs the time from Home Assistant.
+        auto now = id(bm54_clock).now();
+        if (!now.is_valid()) {
+          ESP_LOGW("bm54", "No time from Home Assistant yet, ignoring record %s", ts);
+          return NAN;
+        }
+        const uint32_t now_stamp = ((((((uint32_t) now.year - 2000) * 12 + now.month) * 31 + now.day_of_month) * 24 + now.hour) * 60 + now.minute) * 60 + now.second;
+        if (stamp > now_stamp + 86400) {
+          ESP_LOGW("bm54", "Ignoring record from the future (%s), check the monitor's clock", ts);
+          return NAN;
+        }
         if (stamp <= last) {
           ESP_LOGD("bm54", "Skipping already known record (user %d, %s)", user, ts);
           return NAN;
