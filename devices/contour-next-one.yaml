@@ -1,0 +1,310 @@
+# Ascensia Contour Next One blood glucose meter via the standard Bluetooth
+# Glucose Service (0x1808): Glucose Measurement 0x2A18 and the Record Access
+# Control Point (RACP) 0x2A52.
+#
+# Include it from a gateway config:
+#   packages:
+#     contour_next_one: !include devices/contour-next-one.yaml
+# and add `contour_mac` to secrets.yaml.
+#
+# First pairing: put the meter into pairing mode and enter the PIN it shows
+# in the `Contour PIN` entity in Home Assistant within about 30 seconds.
+# Afterwards the ESP32 connects whenever the meter advertises (Bluetooth on)
+# and fetches all records newer than the last one it has seen.
+
+esp32_ble:
+  # 3 proxy slots + blood pressure monitor + glucose meter
+  max_connections: 5
+  # Allows entering the PIN the meter shows while pairing
+  io_capability: keyboard_only
+
+time:
+  - platform: homeassistant
+    id: contour_clock
+
+globals:
+  # Time (seconds since 2000, meter clock) of the last record passed on.
+  # The meter sends sequence number 0 for every record, so it is no use.
+  - id: contour_last_stamp
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+
+ble_client:
+  - id: contour
+    mac_address: !secret contour_mac
+    auto_connect: true
+    on_connect:
+      - logger.log: "Contour connected, starting encryption/bonding"
+      - lambda: |-
+          auto err = id(contour)->pair();
+          if (err != ESP_OK) ESP_LOGW("contour", "pair() failed: %d", err);
+      - wait_until:
+          condition:
+            lambda: 'return id(contour)->is_paired();'
+          timeout: 40s
+      # Only accept data over a bonded, encrypted link
+      - if:
+          condition:
+            lambda: 'return !id(contour)->is_paired();'
+          then:
+            - logger.log:
+                level: WARN
+                format: "Contour not paired, disconnecting"
+            - ble_client.disconnect: contour
+      - lambda: |-
+          if (!id(contour)->is_paired()) return;
+          // Enable notifications (measurement, context) and indications (RACP)
+          // again now that the link is encrypted. The CCCD handle is looked up
+          // in the ESP-IDF GATT cache.
+          auto enable = [](uint16_t h, uint8_t mode, const char *what) {
+            if (h == 0) {
+              ESP_LOGW("contour", "%s characteristic not found", what);
+              return;
+            }
+            esp_gattc_descr_elem_t descr;
+            uint16_t count = 1;
+            esp_bt_uuid_t cccd_uuid = {.len = ESP_UUID_LEN_16, .uuid = {.uuid16 = ESP_GATT_UUID_CHAR_CLIENT_CONFIG}};
+            auto st = esp_ble_gattc_get_descr_by_char_handle(
+                id(contour)->get_gattc_if(), id(contour)->get_conn_id(), h, cccd_uuid, &descr, &count);
+            uint16_t cccd = (st == ESP_GATT_OK && count > 0) ? descr.handle : h + 1;
+            ESP_LOGI("contour", "%s: value handle 0x%04X, CCCD 0x%04X (lookup status %d)", what, h, cccd, st);
+            uint8_t v[2] = {mode, 0x00};
+            auto err = esp_ble_gattc_write_char_descr(
+                id(contour)->get_gattc_if(), id(contour)->get_conn_id(), cccd,
+                sizeof(v), v, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
+            if (err != ESP_OK) ESP_LOGW("contour", "%s CCCD write failed: %d", what, err);
+          };
+          enable(id(contour_raw)->handle, 0x01, "Measurement");
+          enable(id(contour_context)->handle, 0x01, "Context");
+          enable(id(contour_racp)->handle, 0x02, "RACP");
+      - delay: 1s
+      # Ask for all records newer than the last known sequence number
+      - if:
+          condition:
+            lambda: 'return id(contour)->is_paired();'
+          then:
+            - ble_client.ble_write:
+                id: contour
+                service_uuid: "1808"
+                characteristic_uuid: "2a52"
+                value: !lambda |-
+                  ESP_LOGI("contour", "Requesting all records");
+                  return std::vector<uint8_t>{0x01, 0x01};
+    on_disconnect:
+      - logger.log: "Contour disconnected"
+    on_passkey_request:
+      - logger.log:
+          level: WARN
+          format: "Contour asks for a PIN: enter it in 'Contour PIN' in Home Assistant"
+      - wait_until:
+          condition:
+            lambda: 'return id(contour_pin).state > 0;'
+          timeout: 50s
+      - ble_client.passkey_reply:
+          id: contour
+          passkey: !lambda 'return (uint32_t) id(contour_pin).state;'
+      - logger.log:
+          format: "Contour PIN sent: %06u"
+          args: ['(uint32_t) id(contour_pin).state']
+      # The meter shows a new PIN for every pairing attempt
+      - number.set:
+          id: contour_pin
+          value: 0
+    on_passkey_notification:
+      - logger.log:
+          level: WARN
+          format: "Contour pairing PIN: %06u"
+          args: [passkey]
+
+button:
+  - platform: template
+    name: Contour Messungen abrufen
+    icon: mdi:download
+    on_press:
+      - ble_client.ble_write:
+          id: contour
+          service_uuid: "1808"
+          characteristic_uuid: "2a52"
+          value: !lambda |-
+            ESP_LOGI("contour", "Requesting all records (button)");
+            return std::vector<uint8_t>{0x01, 0x01};
+
+  - platform: template
+    name: Contour alle Messungen erneut senden
+    icon: mdi:history
+    entity_category: config
+    on_press:
+      - globals.set:
+          id: contour_last_stamp
+          value: "0"
+
+number:
+  - platform: template
+    id: contour_pin
+    name: Contour PIN
+    icon: mdi:form-textbox-password
+    entity_category: config
+    optimistic: true
+    min_value: 0
+    max_value: 999999
+    step: 1
+    initial_value: 0
+    mode: box
+
+sensor:
+  # Glucose Measurement 0x2A18 (notify)
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: contour
+    id: contour_raw
+    internal: true
+    update_interval: never
+    service_uuid: "1808"
+    characteristic_uuid: "2a18"
+    notify: true
+    lambda: |-
+      if (!id(contour)->is_paired()) {
+        ESP_LOGW("contour", "Ignoring measurement over an unpaired link");
+        return NAN;
+      }
+      // IEEE-11073 16-bit SFLOAT
+      auto sfloat = [](uint8_t lo, uint8_t hi) -> float {
+        uint16_t raw = lo | (hi << 8);
+        if (raw == 0x07FF || raw == 0x0800 || raw == 0x07FE) return NAN;
+        int16_t mantissa = raw & 0x0FFF;
+        if (mantissa >= 0x0800) mantissa -= 0x1000;
+        int8_t exponent = (raw >> 12) & 0x0F;
+        if (exponent >= 8) exponent -= 16;
+        return mantissa * powf(10.0f, exponent);
+      };
+      ESP_LOGD("contour", "Measurement packet (%u bytes): %s", (unsigned) x.size(), format_hex_pretty(x).c_str());
+      if (x.size() < 10) {
+        ESP_LOGW("contour", "Measurement too short (%u bytes)", (unsigned) x.size());
+        return NAN;
+      }
+      const uint8_t flags = x[0];
+      const uint16_t seq = x[1] | (x[2] << 8);
+      const uint16_t year = x[3] | (x[4] << 8);
+      const uint8_t mon = x[5], day = x[6], hour = x[7], min = x[8], sec = x[9];
+      size_t i = 10;
+      int16_t offset_min = 0;
+      if ((flags & 0x01) && x.size() >= i + 2) {
+        offset_min = (int16_t) (x[i] | (x[i + 1] << 8));
+        i += 2;
+      }
+      if (!(flags & 0x02) || x.size() < i + 3) {
+        ESP_LOGD("contour", "Record #%u has no glucose value", seq);
+        return NAN;
+      }
+      float value = sfloat(x[i], x[i + 1]);
+      // Unit flag: 0 = kg/L, 1 = mol/L -> convert to mg/dL
+      const float mgdl = (flags & 0x04) ? value * 1000.0f * 18.016f : value * 100000.0f;
+      i += 3;
+      const bool time_ok = year >= 2020 && year <= 2099 && mon >= 1 && mon <= 12 &&
+                           day >= 1 && day <= 31 && hour < 24 && min < 60 && sec < 60;
+      if (std::isnan(mgdl) || mgdl <= 0 || mgdl > 1000) {
+        ESP_LOGD("contour", "Ignoring record #%u without a valid value", seq);
+        return NAN;
+      }
+      if (!time_ok) {
+        ESP_LOGW("contour", "Ignoring record #%u with an invalid time (%04u-%02u-%02u %02u:%02u:%02u)",
+                 seq, year, mon, day, hour, min, sec);
+        return NAN;
+      }
+      // Seconds since 2000-01-01 (no time zone, meter clock)
+      auto to_stamp = [](int y, int m, int d, int hh, int mm, int ss) -> int64_t {
+        y -= m <= 2;
+        const int era = y / 400;
+        const int yoe = y - era * 400;
+        const int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+        const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        const int64_t days = (int64_t) era * 146097 + doe - 730425;  // 730425 = 2000-03-01 offset
+        return days * 86400 + hh * 3600 + mm * 60 + ss;
+      };
+      // Base time + time offset = actual measurement time
+      const int64_t stamp = to_stamp(year, mon, day, hour, min, sec) + (int64_t) offset_min * 60;
+      const int64_t sd = stamp + 730425LL * 86400;  // back to days from 0000-03-01 for printing
+      int64_t days = sd / 86400, rem = sd % 86400;
+      const int era = days / 146097;
+      const int doe = days - era * 146097;
+      const int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+      const int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+      const int mp = (5 * doy + 2) / 153;
+      const int d2 = doy - (153 * mp + 2) / 5 + 1;
+      const int m2 = mp < 10 ? mp + 3 : mp - 9;
+      const int y2 = yoe + era * 400 + (m2 <= 2);
+      char ts[20];
+      snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d", y2, m2, d2,
+               (int) (rem / 3600), (int) (rem % 3600 / 60), (int) (rem % 60));
+      // Check against the clock from Home Assistant
+      auto now = id(contour_clock).now();
+      if (!now.is_valid()) {
+        ESP_LOGW("contour", "No time from Home Assistant yet, ignoring record %s", ts);
+        return NAN;
+      }
+      const int64_t now_stamp = to_stamp(now.year, now.month, now.day_of_month, now.hour, now.minute, now.second);
+      if (stamp > now_stamp + 86400) {
+        ESP_LOGW("contour", "Ignoring record from the future (%s), check the meter's clock", ts);
+        return NAN;
+      }
+      if (stamp <= (int64_t) id(contour_last_stamp)) {
+        ESP_LOGD("contour", "Skipping already known record (%s)", ts);
+        return NAN;
+      }
+      id(contour_last_stamp) = (uint32_t) stamp;
+      uint16_t status = 0;
+      if ((flags & 0x08) && x.size() >= i + 2) status = x[i] | (x[i + 1] << 8);
+      ESP_LOGI("contour", "Glucose #%u: %.0f mg/dL, %s (offset %d min), status 0x%04X", seq, mgdl, ts, offset_min, status);
+      id(contour_time).publish_state(ts);
+      id(contour_glucose).publish_state(mgdl);
+      return NAN;
+
+  # Record Access Control Point 0x2A52 (indicate): reports the end of a transfer
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: contour
+    id: contour_racp
+    internal: true
+    update_interval: never
+    service_uuid: "1808"
+    characteristic_uuid: "2a52"
+    notify: true
+    lambda: |-
+      ESP_LOGD("contour", "RACP indication (%u bytes): %s", (unsigned) x.size(), format_hex_pretty(x).c_str());
+      if (x.size() >= 4 && x[0] == 0x06) {
+        // Response code: 1 = success, 6 = no records found
+        ESP_LOGI("contour", "RACP response to op %u: %u", x[2], x[3]);
+      } else if (x.size() >= 3 && x[0] == 0x05) {
+        ESP_LOGI("contour", "RACP record count: %u", x[1] | (x[2] << 8));
+      }
+      return NAN;
+
+  # Glucose Measurement Context 0x2A34 (notify), only logged
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: contour
+    id: contour_context
+    internal: true
+    update_interval: never
+    service_uuid: "1808"
+    characteristic_uuid: "2a34"
+    notify: true
+    lambda: |-
+      ESP_LOGD("contour", "Context record (%u bytes)", (unsigned) x.size());
+      return NAN;
+
+  - platform: template
+    id: contour_glucose
+    name: Blutzucker
+    unit_of_measurement: mg/dL
+    device_class: blood_glucose_concentration
+    icon: mdi:water
+    accuracy_decimals: 0
+    state_class: measurement
+
+text_sensor:
+  - platform: template
+    id: contour_time
+    name: Blutzucker Messzeit
+    icon: mdi:clock-outline

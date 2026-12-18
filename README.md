@@ -39,3 +39,11 @@ On Windows, run ESPHome from PowerShell, because ESP-IDF does not support Git Ba
 - First pairing: start the Bluetooth transfer on the monitor and enter the PIN it shows in the `BM54 PIN` entity in Home Assistant within about 30 seconds. After that, the bond is stored and no PIN is needed.
 - The monitor resends its whole memory on every transfer. Only newer records are published; `BM54 alle Messungen erneut senden` resets this.
 - Set the monitor's clock, since the measurement times come from it.
+
+### Contour Next One glucose meter
+
+`devices/contour-next-one.yaml` reads an Ascensia Contour Next One over the standard Bluetooth Glucose Service and publishes the glucose value in mg/dL and the measurement time.
+
+- Add `contour_mac` to `secrets.yaml` and keep the `packages:` entry (listed last, so its `max_connections: 5` wins).
+- First pairing: put the meter in pairing mode and enter its PIN in the `Contour PIN` entity within about 30 seconds.
+- The meter sends a new measurement when Bluetooth is on after measuring. `Contour Messungen abrufen` asks for stored records. Records are deduplicated by their timestamp, and `Contour alle Messungen erneut senden` resets this.

@@ -10,6 +10,8 @@ substitutions:
 packages:
   # Optional devices read directly by this gateway
   beurer_bm54: !include devices/beurer-bm54.yaml
+  # Listed last: its esp32_ble settings (5 connections) take precedence
+  contour_next_one: !include devices/contour-next-one.yaml
 
 esphome:
   name: ${name}
