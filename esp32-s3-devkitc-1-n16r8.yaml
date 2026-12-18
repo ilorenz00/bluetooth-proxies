@@ -7,6 +7,10 @@ substitutions:
   name: ble-gateway
   friendly_name: BLE Gateway
 
+packages:
+  # Optional devices read directly by this gateway
+  beurer_bm54: !include devices/beurer-bm54.yaml
+
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}

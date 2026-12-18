@@ -30,3 +30,12 @@ esphome -s name ble-gateway-2 -s friendly_name "BLE Gateway 2" run esp32-s3-devk
 ```
 
 On Windows, run ESPHome from PowerShell, because ESP-IDF does not support Git Bash.
+
+### Beurer BM 54 blood pressure monitor
+
+`devices/beurer-bm54.yaml` lets the gateway read a Beurer BM 54 directly over the standard Bluetooth Blood Pressure Service and publish systolic, diastolic, pulse, measurement time and status for the memories M1 and M2 to Home Assistant.
+
+- Add `bm54_mac` to `secrets.yaml` and keep the `packages:` entry in the gateway config.
+- First pairing: start the Bluetooth transfer on the monitor and enter the PIN it shows in the `BM54 PIN` entity in Home Assistant within about 30 seconds. After that, the bond is stored and no PIN is needed.
+- The monitor resends its whole memory on every transfer. Only newer records are published; `BM54 alle Messungen erneut senden` resets this.
+- Set the monitor's clock, since the measurement times come from it.

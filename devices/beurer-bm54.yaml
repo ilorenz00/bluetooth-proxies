@@ -1,0 +1,275 @@
+# Beurer BM 54 blood pressure monitor via the standard Bluetooth
+# Blood Pressure Service (0x1810, Blood Pressure Measurement 0x2A35).
+#
+# Include it from a gateway config:
+#   packages:
+#     beurer_bm54: !include devices/beurer-bm54.yaml
+# and add `bm54_mac` to secrets.yaml.
+#
+# The ESP32 connects automatically when the monitor advertises, i.e. after a
+# measurement once Bluetooth transfer is enabled on the monitor.
+
+esp32_ble:
+  # 3 proxy slots + 1 for the monitor
+  max_connections: 4
+  # Allows entering a PIN if the monitor shows one while pairing
+  io_capability: keyboard_only
+
+ble_client:
+  - id: bm54
+    mac_address: !secret bm54_mac
+    auto_connect: true
+    on_connect:
+      - logger.log: "BM54 connected, starting encryption/bonding"
+      # The monitor only sends measurements over an encrypted (bonded) link
+      - lambda: |-
+          auto err = id(bm54)->pair();
+          if (err != ESP_OK) ESP_LOGW("bm54", "pair() failed: %d", err);
+      - wait_until:
+          condition:
+            lambda: 'return id(bm54)->is_paired();'
+          timeout: 25s
+      # Enable indications again now that the link is encrypted. The CCCD
+      # normally directly follows the characteristic value handle.
+      - lambda: |-
+          if (!id(bm54)->is_paired()) {
+            ESP_LOGW("bm54", "Not paired, measurements may not be sent");
+          }
+          uint16_t h = id(bm54_raw)->handle;
+          if (h == 0) {
+            ESP_LOGW("bm54", "Measurement characteristic not found");
+            return;
+          }
+          uint8_t indicate[2] = {0x02, 0x00};
+          auto err = esp_ble_gattc_write_char_descr(
+              id(bm54)->get_gattc_if(), id(bm54)->get_conn_id(), h + 1,
+              sizeof(indicate), indicate, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
+          ESP_LOGI("bm54", "Indications re-enabled at handle 0x%04X (err %d, paired %d)",
+                   h + 1, err, id(bm54)->is_paired());
+    on_disconnect:
+      - logger.log: "BM54 disconnected"
+    on_passkey_request:
+      - logger.log:
+          level: WARN
+          format: "BM54 asks for a PIN: enter it in 'BM54 PIN' in Home Assistant"
+      - wait_until:
+          condition:
+            lambda: 'return id(bm54_pin).state > 0;'
+          timeout: 50s
+      - ble_client.passkey_reply:
+          id: bm54
+          passkey: !lambda 'return (uint32_t) id(bm54_pin).state;'
+      - logger.log:
+          format: "BM54 PIN sent: %06u"
+          args: ['(uint32_t) id(bm54_pin).state']
+      # The monitor shows a new PIN for every pairing attempt
+      - number.set:
+          id: bm54_pin
+          value: 0
+    on_passkey_notification:
+      - logger.log:
+          level: WARN
+          format: "BM54 pairing PIN: %06u"
+          args: [passkey]
+
+globals:
+  # Timestamp of the last record passed on, per user ID sent by the monitor
+  - id: bm54_last_user0
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: bm54_last_user1
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: bm54_last_user2
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+
+button:
+  - platform: template
+    name: BM54 alle Messungen erneut senden
+    icon: mdi:history
+    entity_category: config
+    on_press:
+      - globals.set:
+          id: bm54_last_user0
+          value: "0"
+      - globals.set:
+          id: bm54_last_user1
+          value: "0"
+      - globals.set:
+          id: bm54_last_user2
+          value: "0"
+
+number:
+  - platform: template
+    id: bm54_pin
+    name: BM54 PIN
+    icon: mdi:form-textbox-password
+    entity_category: config
+    optimistic: true
+    min_value: 0
+    max_value: 999999
+    step: 1
+    initial_value: 0
+    mode: box
+
+sensor:
+  # Receives the raw measurements; the values are published to the template
+  # sensors below so they keep their state when the monitor disconnects.
+  - platform: ble_client
+    type: characteristic
+    ble_client_id: bm54
+    id: bm54_raw
+    internal: true
+    update_interval: never
+    service_uuid: "1810"
+    characteristic_uuid: "2a35"
+    notify: true
+    lambda: |-
+      // IEEE-11073 16-bit SFLOAT
+      auto sfloat = [](uint8_t lo, uint8_t hi) -> float {
+        uint16_t raw = lo | (hi << 8);
+        if (raw == 0x07FF || raw == 0x0800 || raw == 0x07FE) return NAN;
+        int16_t mantissa = raw & 0x0FFF;
+        if (mantissa >= 0x0800) mantissa -= 0x1000;
+        int8_t exponent = (raw >> 12) & 0x0F;
+        if (exponent >= 8) exponent -= 16;
+        return mantissa * powf(10.0f, exponent);
+      };
+      if (x.size() < 7) {
+        ESP_LOGW("bm54", "Measurement too short (%u bytes)", (unsigned) x.size());
+        return NAN;
+      }
+      const uint8_t flags = x[0];
+      const float factor = (flags & 0x01) ? 7.50062f : 1.0f;  // kPa -> mmHg
+      const float sys = sfloat(x[1], x[2]) * factor;
+      const float dia = sfloat(x[3], x[4]) * factor;
+      size_t i = 7;
+      bool time_ok = true;
+      char ts[20] = "";
+      if ((flags & 0x02) && x.size() >= i + 7) {
+        const uint16_t year = x[i] | (x[i + 1] << 8);
+        const uint8_t mon = x[i + 2], day = x[i + 3], hour = x[i + 4], min = x[i + 5], sec = x[i + 6];
+        time_ok = mon >= 1 && mon <= 12 && day >= 1 && day <= 31 && hour < 24 && min < 60 && sec < 60;
+        snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u", year, mon, day, hour, min, sec);
+        i += 7;
+      }
+      float pulse = NAN;
+      if ((flags & 0x04) && x.size() >= i + 2) {
+        pulse = sfloat(x[i], x[i + 1]);
+        i += 2;
+      }
+      int user = -1;
+      if ((flags & 0x08) && x.size() >= i + 1) {
+        user = x[i];
+        i += 1;
+      }
+      uint16_t status = 0;
+      if ((flags & 0x10) && x.size() >= i + 2) {
+        status = x[i] | (x[i + 1] << 8);
+      }
+      // Empty memory slots are sent as 255/255 with an invalid date
+      if (!time_ok || std::isnan(sys) || std::isnan(dia) || sys >= 255 || dia >= 255 || sys <= 0) {
+        ESP_LOGD("bm54", "Ignoring empty record (user %d, %s)", user, ts);
+        return NAN;
+      }
+      // The monitor resends its whole memory on every connection: only pass
+      // on records newer than the last one per user (survives reboots).
+      if (ts[0]) {
+        const uint32_t stamp = ((((((uint32_t) (x[7] | (x[8] << 8)) - 2000) * 12 + x[9]) * 31 + x[10]) * 24 + x[11]) * 60 + x[12]) * 60 + x[13];
+        uint32_t &last = (user <= 0) ? id(bm54_last_user0) : (user == 1) ? id(bm54_last_user1) : id(bm54_last_user2);
+        if (stamp <= last) {
+          ESP_LOGD("bm54", "Skipping already known record (user %d, %s)", user, ts);
+          return NAN;
+        }
+        last = stamp;
+      }
+      std::string st;
+      if (status & 0x0001) st += "Bewegung erkannt, ";
+      if (status & 0x0002) st += "Manschette locker, ";
+      if (status & 0x0004) st += "Unregelmaessiger Puls, ";
+      if ((status & 0x0018) == 0x0008) st += "Puls zu hoch, ";
+      if ((status & 0x0018) == 0x0010) st += "Puls zu niedrig, ";
+      if (status & 0x0020) st += "Messposition falsch, ";
+      st = st.empty() ? "OK" : st.substr(0, st.size() - 2);
+      ESP_LOGI("bm54", "Measurement: %.0f/%.0f mmHg, pulse %.0f, user %d, %s, %s", sys, dia, pulse, user, ts, st.c_str());
+      // Memory M1 is sent as user 0, M2 as user 1
+      const bool m2 = user == 1;
+      if (ts[0]) (m2 ? id(m2_time) : id(m1_time))->publish_state(ts);
+      (m2 ? id(m2_status) : id(m1_status))->publish_state(st);
+      if (!std::isnan(pulse)) (m2 ? id(m2_pulse) : id(m1_pulse))->publish_state(pulse);
+      (m2 ? id(m2_diastolic) : id(m1_diastolic))->publish_state(dia);
+      (m2 ? id(m2_systolic) : id(m1_systolic))->publish_state(sys);
+      return NAN;
+
+  - platform: template
+    id: m1_systolic
+    name: M1 Blutdruck systolisch
+    unit_of_measurement: mmHg
+    icon: mdi:heart-pulse
+    accuracy_decimals: 0
+    state_class: measurement
+
+  - platform: template
+    id: m1_diastolic
+    name: M1 Blutdruck diastolisch
+    unit_of_measurement: mmHg
+    icon: mdi:heart-pulse
+    accuracy_decimals: 0
+    state_class: measurement
+
+  - platform: template
+    id: m1_pulse
+    name: M1 Puls
+    unit_of_measurement: bpm
+    icon: mdi:heart
+    accuracy_decimals: 0
+    state_class: measurement
+
+  - platform: template
+    id: m2_systolic
+    name: M2 Blutdruck systolisch
+    unit_of_measurement: mmHg
+    icon: mdi:heart-pulse
+    accuracy_decimals: 0
+    state_class: measurement
+
+  - platform: template
+    id: m2_diastolic
+    name: M2 Blutdruck diastolisch
+    unit_of_measurement: mmHg
+    icon: mdi:heart-pulse
+    accuracy_decimals: 0
+    state_class: measurement
+
+  - platform: template
+    id: m2_pulse
+    name: M2 Puls
+    unit_of_measurement: bpm
+    icon: mdi:heart
+    accuracy_decimals: 0
+    state_class: measurement
+
+text_sensor:
+  - platform: template
+    id: m1_time
+    name: M1 Blutdruck Messzeit
+    icon: mdi:clock-outline
+
+  - platform: template
+    id: m1_status
+    name: M1 Blutdruck Messstatus
+    icon: mdi:alert-circle-outline
+
+  - platform: template
+    id: m2_time
+    name: M2 Blutdruck Messzeit
+    icon: mdi:clock-outline
+
+  - platform: template
+    id: m2_status
+    name: M2 Blutdruck Messstatus
+    icon: mdi:alert-circle-outline
